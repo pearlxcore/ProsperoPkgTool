@@ -1194,9 +1194,9 @@ public static class CliApplication
 
         var console = new ConsoleProgress(verbose);
 
-        if (ProsperoPackageReader.Read(package).Kind == ProsperoPackageKind.FinalizedDebug &&
-            ProsperoPackageContent.RequiresFileBacked(package, noPasscode ? null : passcode))
-            return RunInnerImageExtractFileBacked(package, selection, output, noPasscode ? null : passcode, mountMode, console);
+        if (ProsperoPackageContent.RequiresFileBacked(package, noPasscode ? null : passcode))
+            return RunInnerImageExtractFileBacked(package, selection, output, noPasscode ? null : passcode,
+                mountMode, console, referencePackage);
 
         ProsperoDecodedPackage decoded = ProsperoPackageContent.Read(package, noPasscode ? null : passcode, referencePackage);
         if (mountMode)
@@ -1248,9 +1248,11 @@ public static class CliApplication
     }
 
     private static int RunInnerImageExtractFileBacked(
-        string package, string? selection, string output, string? passcode, bool mountMode, ConsoleProgress console)
+        string package, string? selection, string output, string? passcode, bool mountMode,
+        ConsoleProgress console, string? referencePackage = null)
     {
-        using ProsperoFileBackedPackage fileBacked = ProsperoPackageContent.ReadFileBacked(package, passcode);
+        using ProsperoFileBackedPackage fileBacked =
+            ProsperoPackageContent.ReadFileBacked(package, passcode, false, referencePackage);
         if (mountMode)
         {
             Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(output))!);
@@ -1323,15 +1325,15 @@ public static class CliApplication
         ProsperoPackageInspection inspection = ProsperoPackageReader.Read(package);
         try
         {
-            bool large = inspection.Kind == ProsperoPackageKind.FinalizedDebug &&
-                ProsperoPackageContent.RequiresFileBacked(package, passcode);
+            bool large = ProsperoPackageContent.RequiresFileBacked(package, passcode);
             string prefix = NormalizeInnerSelection(subtree);
             if (repairOffsets)
                 Console.Error.WriteLine("Note: reconstructing truncated 64-bit directory offsets for listing; file data offsets may remain truncated.");
             IReadOnlyList<ProsperoInnerPfsReader.Entry> all;
             if (large)
             {
-                using ProsperoFileBackedPackage fileBacked = ProsperoPackageContent.ReadFileBacked(package, passcode, repairOffsets);
+                using ProsperoFileBackedPackage fileBacked =
+                    ProsperoPackageContent.ReadFileBacked(package, passcode, repairOffsets, referencePackage);
                 all = fileBacked.Entries;
                 foreach (ProsperoInnerPfsReader.Entry entry in all
                     .Where(e => e.Path == prefix || e.Path.StartsWith(prefix + "/", StringComparison.Ordinal)))

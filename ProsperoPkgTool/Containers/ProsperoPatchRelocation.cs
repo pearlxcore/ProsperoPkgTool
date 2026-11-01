@@ -51,7 +51,11 @@ public static class ProsperoPatchRelocation
 
         using var patch = File.OpenRead(Path.GetFullPath(patchPath));
         using var reference = File.OpenRead(Path.GetFullPath(referencePath));
-        var virtualImage = new byte[checked((tables.Count - 1) * BlockSize)];
+        long imageLength = checked((long)(tables.Count - 1) * BlockSize);
+        if (imageLength > Array.MaxLength)
+            throw new NotSupportedException(
+                "Patch virtual image is too large for in-memory reconstruction; use the file-backed patch reader.");
+        var virtualImage = new byte[(int)imageLength];
         for (int destination = 1; destination < tables.Count; destination++)
         {
             uint origin = tables.Origin[destination];

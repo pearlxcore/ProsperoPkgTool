@@ -24,6 +24,7 @@ public sealed record ProsperoDecodedPackage(
 public sealed class ProsperoFileBackedPackage : IDisposable
 {
     private readonly FileStream _stream;
+    private readonly FileStream? _referenceStream;
     private readonly AesXts _xts;
     private readonly Func<long, int, byte[]> _readRegion;
 
@@ -37,7 +38,8 @@ public sealed class ProsperoFileBackedPackage : IDisposable
         IReadOnlyList<ProsperoInnerPfsReader.Entry> entries,
         FileStream stream,
         AesXts xts,
-        Func<long, int, byte[]> readRegion)
+        Func<long, int, byte[]> readRegion,
+        FileStream? referenceStream = null)
     {
         Inspection = inspection;
         Naps = naps;
@@ -47,6 +49,7 @@ public sealed class ProsperoFileBackedPackage : IDisposable
         OuterPfsIcvValid = outerPfsIcvValid;
         Entries = entries;
         _stream = stream;
+        _referenceStream = referenceStream;
         _xts = xts;
         _readRegion = readRegion;
     }
@@ -73,6 +76,7 @@ public sealed class ProsperoFileBackedPackage : IDisposable
     {
         _xts.Dispose();
         _stream.Dispose();
+        _referenceStream?.Dispose();
     }
 }
 
@@ -86,11 +90,17 @@ public static class ProsperoPackageContent
     /// dispose the result to release the package stream.
     /// </summary>
     public static ProsperoFileBackedPackage ReadFileBacked(string packagePath, string? passcode = null,
-        bool repairTruncatedOffsets = false)
+        bool repairTruncatedOffsets = false, string? referencePackagePath = null)
     {
         ProsperoPackageInspection inspection = ProsperoPackageReader.Read(packagePath);
         if (inspection.Fih is not { } fih)
             throw new InvalidDataException("The package has no finalized FIH/PFS payload.");
+        if (inspection.Kind == ProsperoPackageKind.FinalizedPatchDebug)
+        {
+            if (string.IsNullOrWhiteSpace(referencePackagePath))
+                throw new InvalidDataException("Patch payload reconstruction requires the base/reference package path.");
+            return ReadPatchFileBacked(packagePath, referencePackagePath, passcode, repairTruncatedOffsets, inspection);
+        }
         if (inspection.Kind != ProsperoPackageKind.FinalizedDebug)
             throw new InvalidDataException("The file-backed reader supports finalized debug packages only.");
         if (inspection.Cnt.ContentId.Length != 36)
@@ -147,6 +157,8 @@ public static class ProsperoPackageContent
     public static bool RequiresFileBacked(string packagePath, string? passcode = null)
     {
         ProsperoPackageInspection inspection = ProsperoPackageReader.Read(packagePath);
+        if (inspection.Kind == ProsperoPackageKind.FinalizedPatchDebug)
+            return true;
         if (inspection.Kind != ProsperoPackageKind.FinalizedDebug || inspection.Fih is not { } fih)
             return false;
         if (fih.PfsSize > (1L << 31))
@@ -234,6 +246,173 @@ public static class ProsperoPackageContent
                 (offset, length) => image.AsSpan(checked((int)offset), length).ToArray(), ReadInnerSuperblockHint(stream)));
         byte[] mount = ProsperoPs5InnerImageReader.ReconstructMount(image, blocks);
         return new ProsperoDecodedPackage(inspection, image, naps, mount, blocks, pfs.VerifySuperblockIcv());
+    }
+
+    /// <summary>
+    /// File-backed decode for a debug LIH patch. The virtual <c>pfs_image.dat</c> is reconstructed
+    /// block-by-block from the base and patch packages on demand; it is never materialized as one
+    /// <c>byte[]</c>, so multi-GB/multi-10-GB titles stay within bounded memory.
+    /// </summary>
+    private static ProsperoFileBackedPackage ReadPatchFileBacked(string packagePath,
+        string referencePackagePath, string? passcode, bool repairTruncatedOffsets,
+        ProsperoPackageInspection inspection)
+    {
+        ProsperoPackageInspection reference = ProsperoPackageReader.Read(referencePackagePath);
+        if (reference.Kind != ProsperoPackageKind.FinalizedDebug)
+            throw new InvalidDataException("Patch reference must be a finalized debug base package; patch-chain references are not yet verified.");
+        if (!string.Equals(reference.Cnt.ContentId, inspection.Cnt.ContentId, StringComparison.Ordinal))
+            throw new InvalidDataException("Patch and reference package content IDs do not match.");
+        if (inspection.Fih is not { } fih || inspection.Lih is not { } lih)
+            throw new InvalidDataException("Patch LIH/FIH geometry is unavailable.");
+
+        FileStream patch = File.OpenRead(Path.GetFullPath(packagePath));
+        FileStream referenceStream = File.OpenRead(Path.GetFullPath(referencePackagePath));
+        AesXts? xts = null;
+        try
+        {
+            byte[] expectedReferenceDigest = new byte[32];
+            byte[] actualReferenceDigest = new byte[32];
+            patch.Position = checked((long)lih.FihOffset + 0xD0);
+            patch.ReadExactly(expectedReferenceDigest);
+            referenceStream.Position = 0x30;
+            referenceStream.ReadExactly(actualReferenceDigest);
+            if (!expectedReferenceDigest.AsSpan().SequenceEqual(actualReferenceDigest))
+                throw new InvalidDataException("Patch FIH reference digest does not match the supplied base package.");
+
+            OuterPfsReader pfs = OuterPfsReader.Open(patch,
+                checked((long)fih.PfsOffset), checked((long)fih.PfsSize));
+            byte[] ekpfs = ProsperoKeys.ComputeEkpfs(inspection.Cnt.ContentId,
+                passcode ?? Gp5.Gp5Constants.DefaultPasscode);
+            (byte[] tweak, byte[] data) = ProsperoKeys.DeriveOuterPfsXtsKeys(ekpfs, pfs.Seed);
+            xts = new AesXts(data, tweak);
+            byte[] naps = ReadPatchNaps(patch, fih, lih, pfs, xts);
+            NapsLayoutDocument napsDocument = ProsperoNapsLayout.Parse(naps);
+
+            ProsperoPatchRelocation.Tables tables = ProsperoPatchRelocation.Read(packagePath, inspection);
+            int blockCount = tables.Count - 1;
+            if (blockCount <= 0)
+                throw new InvalidDataException("Patch relocation table contains no virtual PFS blocks.");
+            long virtualLength = checked((long)blockCount * OuterPfsReader.BlockSize);
+            uint[] sectors = BuildPatchSectorMap(napsDocument, blockCount);
+            AesXts decrypt = xts;
+
+            byte[] ReadEncryptedBlock(int blockIndex)
+            {
+                int destination = checked(blockIndex + 1);
+                uint origin = tables.Origin[destination];
+                uint gathered = tables.Gathered[destination];
+                FileStream source;
+                uint sourceBlock;
+                if (origin != uint.MaxValue)
+                {
+                    source = referenceStream;
+                    sourceBlock = origin;
+                }
+                else if (gathered != uint.MaxValue)
+                {
+                    source = patch;
+                    sourceBlock = gathered;
+                }
+                else
+                {
+                    throw new InvalidDataException($"Patch relocation destination block {destination} has no source.");
+                }
+                long sourceOffset = checked((long)sourceBlock * OuterPfsReader.BlockSize);
+                if (sourceOffset < 0 || sourceOffset > source.Length - OuterPfsReader.BlockSize)
+                    throw new InvalidDataException($"Patch relocation source block {sourceBlock} is outside the package.");
+                byte[] cipher = new byte[OuterPfsReader.BlockSize];
+                source.Position = sourceOffset;
+                source.ReadExactly(cipher);
+                return decrypt.Decrypt(cipher, sectors[blockIndex]);
+            }
+
+            byte[] ReadDecryptedRegion(long offset, int length)
+            {
+                if (offset < 0 || length < 0 || offset + length > virtualLength)
+                    throw new InvalidDataException($"Virtual patch region 0x{offset:X}+0x{length:X} is outside the image.");
+                if (length == 0) return [];
+                var result = new byte[length];
+                int firstBlock = checked((int)(offset / OuterPfsReader.BlockSize));
+                int lastBlock = checked((int)((offset + length - 1) / OuterPfsReader.BlockSize));
+                int destination = 0;
+                for (int block = firstBlock; block <= lastBlock; block++)
+                {
+                    byte[] plain = ReadEncryptedBlock(block);
+                    int start = block == firstBlock
+                        ? (int)(offset - (long)block * OuterPfsReader.BlockSize)
+                        : 0;
+                    int take = Math.Min((int)OuterPfsReader.BlockSize - start, length - destination);
+                    Array.Copy(plain, start, result, destination, take);
+                    destination += take;
+                }
+                return result;
+            }
+
+            long innerSuperblockHint = ReadInnerSuperblockHint(patch);
+            IReadOnlyList<ProsperoPs5InnerImageReader.InnerBlock> blocks =
+                NapsDialectRegistry.Select(naps, virtualLength, candidate =>
+                    NapsDialectRegistry.ProbePfs(candidate, virtualLength, ReadDecryptedRegion,
+                        innerSuperblockHint));
+            long mountLength = ProsperoPs5InnerImageReader.MountSize(blocks);
+            IReadOnlyList<ProsperoInnerPfsReader.Entry> entries;
+            using (var mount = new ProsperoInnerMountStream(blocks, virtualLength, ReadDecryptedRegion))
+                entries = ProsperoInnerPfsReader.Enumerate(mount, innerSuperblockHint, repairTruncatedOffsets);
+
+            return new ProsperoFileBackedPackage(inspection, naps, blocks, virtualLength, mountLength,
+                pfs.VerifySuperblockIcv(), entries, patch, xts, ReadDecryptedRegion, referenceStream);
+        }
+        catch
+        {
+            xts?.Dispose();
+            patch.Dispose();
+            referenceStream.Dispose();
+            throw;
+        }
+    }
+
+    private static byte[] ReadPatchNaps(FileStream patch, ProsperoFihHeader fih, ProsperoLihHeader lih,
+        OuterPfsReader pfs, AesXts xts)
+    {
+        byte[] fihHeader = new byte[0x40];
+        patch.Position = checked((long)lih.FihOffset);
+        patch.ReadExactly(fihHeader);
+        long metadataSectorBase = BinaryPrimitives.ReadInt64LittleEndian(fihHeader.AsSpan(0x20, 8)) /
+                                  OuterPfsReader.BlockSize;
+        if (metadataSectorBase < 2)
+            throw new InvalidDataException("Patch FIH metadata-sector base is invalid.");
+        int napsBlock = pfs.SuperblockIndex - 1;
+        if (napsBlock < 0)
+            throw new InvalidDataException("Patch outer PFS has no NAPS block before its superblock.");
+        byte[] encryptedNaps = new byte[OuterPfsReader.BlockSize];
+        patch.Position = checked((long)fih.PfsOffset + (long)napsBlock * OuterPfsReader.BlockSize);
+        patch.ReadExactly(encryptedNaps);
+        return xts.Decrypt(encryptedNaps, 0x800000000000UL | checked((ulong)(metadataSectorBase - 2)));
+    }
+
+    private static uint[] BuildPatchSectorMap(NapsLayoutDocument document, int blockCount)
+    {
+        var sectors = new uint[blockCount];
+        for (int i = 0; i < sectors.Length; i++) sectors[i] = (uint)i;
+        for (int i = 0; i < document.CblockInfos.Count; i++)
+        {
+            NapsCblockInfoEntry run = document.CblockInfos[i];
+            if (!run.IsRunBase) continue;
+            long sourceOffset = ((long)run.CoffsetStart256K << 18) | run.CoffsetStartMod256K;
+            int runStart = checked((int)(sourceOffset / OuterPfsReader.BlockSize));
+            if (runStart < 0 || runStart >= blockCount) continue;
+            int runEnd = blockCount;
+            for (int next = i + 1; next < document.CblockInfos.Count; next++)
+            {
+                NapsCblockInfoEntry candidate = document.CblockInfos[next];
+                if (!candidate.IsRunBase) continue;
+                long nextOffset = ((long)candidate.CoffsetStart256K << 18) | candidate.CoffsetStartMod256K;
+                int nextStart = checked((int)(nextOffset / OuterPfsReader.BlockSize));
+                if (nextStart > runStart) { runEnd = Math.Min(runEnd, nextStart); break; }
+            }
+            for (int block = runStart; block < runEnd; block++)
+                sectors[block] = unchecked(run.TweakIdxStart + (uint)(block - runStart));
+        }
+        return sectors;
     }
 
     private static ProsperoDecodedPackage ReadPatch(string packagePath, string? referencePackagePath,
@@ -489,16 +668,16 @@ public static class ProsperoPackageVerifier
             // Multi-GB finalized-debug PFS images cannot be materialized as one byte[]; the
             // in-memory reader rejects them, so mirror img_info and reconstruct via the
             // file-backed reader instead of reporting the whole payload as unavailable.
-            bool large = inspection.Kind == ProsperoPackageKind.FinalizedDebug &&
-                ProsperoPackageContent.RequiresFileBacked(packagePath, passcode);
+            bool large = ProsperoPackageContent.RequiresFileBacked(packagePath, passcode);
             if (large)
             {
-                using ProsperoFileBackedPackage fileBacked = ProsperoPackageContent.ReadFileBacked(packagePath, passcode);
+                using ProsperoFileBackedPackage fileBacked =
+                    ProsperoPackageContent.ReadFileBacked(packagePath, passcode, false, referencePackagePath);
                 // Verification keeps its full decode pass (validating every stored/Kraken block) but
                 // streams it on demand instead of reconstructing a multi-GB temp mount.
                 fileBacked.DecodeAllBlocks();
                 AddDecodedChecks(Add, fileBacked.Blocks, fileBacked.Entries, fileBacked.OuterPfsIcvValid,
-                    ProsperoPackageKind.FinalizedDebug);
+                    inspection.Kind);
             }
             else
             {
