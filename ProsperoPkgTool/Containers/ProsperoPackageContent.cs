@@ -295,6 +295,7 @@ public static class ProsperoPackageContent
             long virtualLength = checked((long)blockCount * OuterPfsReader.BlockSize);
             uint[] sectors = BuildPatchSectorMap(napsDocument, blockCount);
             AesXts decrypt = xts;
+            bool plainNoAuth = pfs.IsPlainNoAuth;
 
             byte[] ReadEncryptedBlock(int blockIndex)
             {
@@ -323,7 +324,7 @@ public static class ProsperoPackageContent
                 byte[] cipher = new byte[OuterPfsReader.BlockSize];
                 source.Position = sourceOffset;
                 source.ReadExactly(cipher);
-                return decrypt.Decrypt(cipher, sectors[blockIndex]);
+                return plainNoAuth ? cipher : decrypt.Decrypt(cipher, sectors[blockIndex]);
             }
 
             byte[] ReadDecryptedRegion(long offset, int length)
@@ -386,6 +387,8 @@ public static class ProsperoPackageContent
         byte[] encryptedNaps = new byte[OuterPfsReader.BlockSize];
         patch.Position = checked((long)fih.PfsOffset + (long)napsBlock * OuterPfsReader.BlockSize);
         patch.ReadExactly(encryptedNaps);
+        if (pfs.IsPlainNoAuth)
+            return encryptedNaps;
         return xts.Decrypt(encryptedNaps, 0x800000000000UL | checked((ulong)(metadataSectorBase - 2)));
     }
 
@@ -460,7 +463,9 @@ public static class ProsperoPackageContent
         byte[] encryptedNaps = new byte[OuterPfsReader.BlockSize];
         package.Position = checked((long)fih.PfsOffset + napsBlock * OuterPfsReader.BlockSize);
         package.ReadExactly(encryptedNaps);
-        byte[] naps = xts.Decrypt(encryptedNaps, 0x800000000000UL | checked((ulong)(metadataSectorBase - 2)));
+        byte[] naps = pfs.IsPlainNoAuth
+            ? encryptedNaps
+            : xts.Decrypt(encryptedNaps, 0x800000000000UL | checked((ulong)(metadataSectorBase - 2)));
         _ = ProsperoNapsLayout.DecodeHeader(naps);
 
         ProsperoPatchRelocation.Tables tables = ProsperoPatchRelocation.Read(packagePath, inspection);
