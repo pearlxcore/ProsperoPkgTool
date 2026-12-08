@@ -288,21 +288,40 @@ public static class ProsperoSiArchive
         int blockCount = checked((int)((length + ChunkCrcBlockSize - 1) / ChunkCrcBlockSize));
         byte[] crc = new byte[blockCount * 4];
         byte[] buffer = new byte[ChunkCrcBlockSize];
-        using var sha = System.Security.Cryptography.IncrementalHash.CreateHash(
-            System.Security.Cryptography.HashAlgorithmName.SHA3_256);
+
+        // Prefer the OS SHA3-256 (native, an order of magnitude faster); fall back to the engine's
+        // clean-room Keccak stream state on platforms without BCL/CNG SHA3 (e.g. Windows 10), where
+        // IncrementalHash would throw PlatformNotSupportedException at creation time. Both emit the
+        // identical FIPS 202 digest, so the package bytes do not depend on the host OS.
+        Action<ReadOnlySpan<byte>> absorb;
+        Func<byte[]> finalize;
+        if (System.Security.Cryptography.SHA3_256.IsSupported)
+        {
+            var native = System.Security.Cryptography.IncrementalHash.CreateHash(
+                System.Security.Cryptography.HashAlgorithmName.SHA3_256);
+            absorb = data => native.AppendData(data);
+            finalize = () => { using (native) return native.GetHashAndReset(); };
+        }
+        else
+        {
+            var managed = new Sha3.Sha3StreamState();
+            absorb = managed.Append;
+            finalize = managed.Finish;
+        }
+
         long remaining = length;
         int index = 0;
         while (remaining > 0)
         {
             int len = (int)Math.Min(ChunkCrcBlockSize, remaining);
             int read = ReadFully(stream, buffer, len);
-            sha.AppendData(buffer.AsSpan(0, read));
+            absorb(buffer.AsSpan(0, read));
             uint value = ProsperoCrc32C.Compute(buffer.AsSpan(0, read));
             BinaryPrimitives.WriteUInt32LittleEndian(crc.AsSpan(index * 4), value);
             remaining -= read;
             index++;
         }
-        return (sha.GetHashAndReset(), crc);
+        return (finalize(), crc);
     }
 
     /// <summary>
