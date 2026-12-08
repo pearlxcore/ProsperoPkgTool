@@ -818,10 +818,22 @@ public static class ProsperoPackageVerifier
         if (value.Length != 0x1E0) return false;
         ProsperoCntEntry? param = inspection.Entries.FirstOrDefault(e => e.Id == (uint)CntEntryId.ParamJson);
         if (param is not null && !Sha3.Sha3_256(ProsperoPackageContent.ReadCntEntry(path, inspection, param)).AsSpan().SequenceEqual(value.AsSpan(0xC0, 32))) return false;
+        // PlayGo digest slot 0xE0 accepts two writer conventions:
+        // 1. The clean-room writer, retail samples and the fpkg-gui 0.6.5 lineage: SHA3-256 over the
+        //    digests of playgo-chunk.dat (0x1001), playgo-hash-table.dat (0x2010) and
+        //    playgo-ficm.dat (0x2011) in that fixed order.
+        // 2. The fpkg-gui 0.6.8+ (Drakmor) lineage: SHA3-256 over the digests of every playgo-named
+        //    CNT entry in table order, which additionally covers playgo-scenario.json (id 0x3000).
         uint[] ids = [(uint)CntEntryId.PlaygoChunkDat, (uint)CntEntryId.PlaygoHashTable, (uint)CntEntryId.PlaygoFicm];
-        byte[] joined = ids.SelectMany(id => inspection.Entries.Where(e => e.Id == id)
-            .Select(e => Sha3.Sha3_256(ProsperoPackageContent.ReadCntEntry(path, inspection, e))))
+        byte[] legacy = ids.SelectMany(id => inspection.Entries.Where(e => e.Id == id)
+                .Select(e => Sha3.Sha3_256(ProsperoPackageContent.ReadCntEntry(path, inspection, e))))
             .SelectMany(digest => digest).ToArray();
-        return joined.Length == 0 || Sha3.Sha3_256(joined).AsSpan().SequenceEqual(value.AsSpan(0xE0, 32));
+        if (legacy.Length == 0) return true;
+        if (Sha3.Sha3_256(legacy).AsSpan().SequenceEqual(value.AsSpan(0xE0, 32))) return true;
+        byte[] playgoNamed = inspection.Entries
+            .Where(e => e.DisplayName.Contains("playgo", StringComparison.OrdinalIgnoreCase))
+            .SelectMany(e => Sha3.Sha3_256(ProsperoPackageContent.ReadCntEntry(path, inspection, e)))
+            .ToArray();
+        return Sha3.Sha3_256(playgoNamed).AsSpan().SequenceEqual(value.AsSpan(0xE0, 32));
     }
 }
